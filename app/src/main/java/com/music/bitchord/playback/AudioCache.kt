@@ -32,6 +32,7 @@ import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.SourceStream
 import com.music.bitchord.data.sources.TrackMatcher
+import com.music.bitchord.meld.playback.BitChordTrackLoadBridge
 import com.music.bitchord.download.Downloads
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1212,6 +1213,16 @@ object AudioCache {
                     upstreamDs
                 } else {
                     settleDirectEntry(dataSpec.uri)
+                    // meld-hook: Phase 0 passive cache lookup telemetry (exception-safe)
+                    if (dataSpec.position == 0L && ::cache.isInitialized) {
+                        runCatching {
+                            val key = keyFactory.buildCacheKey(dataSpec)
+                            val cached = cache.getCachedBytes(key, 0L, PRELOAD_BYTES)
+                            mediaIdIn(dataSpec.uri)?.let {
+                                BitChordTrackLoadBridge.onCacheLookup(it, key, hit = cached > 0L, cachedBytes = cached)
+                            }
+                        }
+                    }
                     cacheDs
                 }
                 return activeDs.open(dataSpec)
@@ -1416,6 +1427,12 @@ object AudioCache {
     fun prefetchQueue(upcoming: List<Upcoming>) {
         val mediaIds = upcoming.map { it.mediaId }
         if (mediaIds == pendingQueue) return
+        // meld-hook: Phase 1 passive shadow prefetch plan observation
+        BitChordTrackLoadBridge.onPrefetchQueued(
+            upcomingIds = upcoming.map { it.mediaId to it.target },
+            downloadedIds = Downloads.saved.value.keys,
+            currentTrackHoldingBandwidth = SmartTrackBuffer.holdsBandwidthForCurrentTrack(),
+        )
         android.util.Log.d("BCFetchDebug", "prefetchQueue: head ${pendingQueue.firstOrNull()} -> ${mediaIds.firstOrNull()}")
         pendingQueue = mediaIds
         job?.cancel()
@@ -1547,6 +1564,12 @@ object AudioCache {
     fun prefetchDirect(upcoming: Upcoming) {
         directJob?.cancel()
         val id = upcoming.mediaId
+        // meld-hook: Phase 1 passive shadow prefetch plan observation (direct mode)
+        BitChordTrackLoadBridge.onPrefetchQueued(
+            upcomingIds = listOf(id to upcoming.target),
+            downloadedIds = Downloads.saved.value.keys,
+            currentTrackHoldingBandwidth = SmartTrackBuffer.holdsBandwidthForCurrentTrack(),
+        )
         // A source-backed row resolves through its own source when opened, and
         // a downloaded or reverted track never reads this entry at all.
         if (SourceRegistry.parseTrackKey(id) != null || id in Downloads.saved.value || OriginalVersion.isPinned(id)) {
@@ -2376,8 +2399,41 @@ object AudioCache {
      * [CacheWriter] fetches only the gaps, so a range already partly on disk —
      * from a track played earlier, or skipped back to — costs only the rest.
      */
-    private suspend fun fetch(videoId: String, position: Long, length: Long) =
-        fetch(videoId, Uri.parse("bitchord://watch?v=$videoId"), position, length)
+    private suspend fun fetch(videoId: String, position: Long, length: Long) {
+        // meld-hook: Phase 0 passive read-ahead delta byte measurement (excludes warmRange/Automix)
+        val startedAtNs = System.nanoTime()
+        val beforeBytes = runCatching {
+            if (::cache.isInitialized && position >= 0L && length > 0L) cache.getCachedBytes(videoId, position, length) else 0L
+        }.getOrDefault(0L)
+        var cancelled = false
+        try {
+            fetch(videoId, Uri.parse("bitchord://watch?v=$videoId"), position, length)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            cancelled = true
+            throw e
+        } finally {
+            runCatching {
+                val afterBytes = if (::cache.isInitialized && position >= 0L && length > 0L) {
+                    cache.getCachedBytes(videoId, position, length)
+                } else {
+                    beforeBytes
+                }
+                val delta = (afterBytes - beforeBytes).coerceAtLeast(0L)
+                if (delta > 0L || cancelled) {
+                    BitChordTrackLoadBridge.onPrefetchMeasured(
+                        mediaId = videoId,
+                        queueSlot = 1,
+                        cacheKey = videoId,
+                        isFullTrack = position > 0L || length > PRELOAD_BYTES,
+                        bytesFetched = delta,
+                        durationMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).coerceAtLeast(0L),
+                        completed = !cancelled && afterBytes >= length,
+                        cancelled = cancelled,
+                    )
+                }
+            }
+        }
+    }
 
     /**
      * [pinKey] forces the write to land under [cacheKey] instead of wherever

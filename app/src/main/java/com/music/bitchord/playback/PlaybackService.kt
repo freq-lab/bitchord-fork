@@ -162,6 +162,7 @@ import com.music.bitchord.data.sources.SourceResolver
 import com.music.bitchord.data.sources.SourceStream
 import com.music.bitchord.data.sources.StreamFormat
 import com.music.bitchord.data.sources.TrackMatcher
+import com.music.bitchord.meld.playback.BitChordTrackLoadBridge
 import com.music.bitchord.playback.smart.AutomixAnalysisSource
 import com.music.bitchord.playback.smart.VersionAudioAligner
 import com.music.bitchord.ui.player.KaraokeStatus
@@ -1505,6 +1506,14 @@ class PlaybackService : MediaLibraryService() {
             // A stall is the one moment the background copy must get out of
             // the way; a resumed track is when it may continue.
             updateSmartBufferHold(exoPlayer)
+            // meld-hook: Phase 0 passive playback state / rebuffer telemetry
+            BitChordTrackLoadBridge.onPlaybackStateChanged(
+                mediaId = exoPlayer.currentMediaItem?.mediaId,
+                isReady = state == Player.STATE_READY,
+                isBuffering = state == Player.STATE_BUFFERING,
+                isEnded = state == Player.STATE_ENDED,
+                isIdle = state == Player.STATE_IDLE,
+            )
             if (state == Player.STATE_ENDED) {
                 SleepTimer.cancel()
                 // The queue ran dry: this track's smart-buffered copy is done.
@@ -1770,6 +1779,8 @@ class PlaybackService : MediaLibraryService() {
         localBitrateCache.clear()
         measuredBitrateCache.clear()
         QualityUpgrade.forgetLastSession()
+        // meld-hook: clear session-scoped bridge state on warm same-process restart
+        BitChordTrackLoadBridge.forgetLastSession()
         // Anything a previous service left is for the track it was playing,
         // not for this one; see [SmartTrackBuffer.init].
         SmartTrackBuffer.init(this)
@@ -2166,10 +2177,33 @@ class PlaybackService : MediaLibraryService() {
                     .setHttpRequestHeaders(headers)
                     .build()
             }
+            val resolveStartNs = System.nanoTime()
+            val resolveTarget = SourceResolver.targetIn(dataSpec.uri)
             val won = runBlocking(about) {
                 resolveWithModulePriority(
                     videoId = videoId,
-                    target = SourceResolver.targetIn(dataSpec.uri),
+                    target = resolveTarget,
+                )
+            }
+            // meld-hook: Phase 0/1 passive resolve completion telemetry (covers Direct + Race)
+            val resolveDurationMs = ((System.nanoTime() - resolveStartNs) / 1_000_000L).coerceAtLeast(0L)
+            when (won) {
+                is Resolved.Module -> BitChordTrackLoadBridge.onResolveCompleted(
+                    mediaId = videoId,
+                    target = resolveTarget,
+                    stream = won.stream,
+                    sourceKind = won.stream.sourceConfigId?.let { SourceRegistry.config(it)?.kind },
+                    durationMs = resolveDurationMs,
+                    fellBackToYouTube = false,
+                )
+                is Resolved.YouTube -> BitChordTrackLoadBridge.onResolveCompleted(
+                    mediaId = videoId,
+                    target = resolveTarget,
+                    stream = null,
+                    sourceKind = null,
+                    durationMs = resolveDurationMs,
+                    fellBackToYouTube = true,
+                    youtubeBitrateKbps = NerdStats.pickedBitrateKbps(videoId),
                 )
             }
             when (won) {
@@ -4926,6 +4960,14 @@ class PlaybackService : MediaLibraryService() {
         }
         currentAudioInputFormat = null
         NerdStats.onTrackTransition(mediaItem?.mediaId)
+        // meld-hook: Phase 0/1 passive track transition & load generation seam
+        BitChordTrackLoadBridge.onMediaTransition(
+            fromMediaId = null,
+            toMediaId = mediaItem?.mediaId,
+            target = mediaItem?.let { TrackMatcher.targetOf(it.toSong()) },
+            crossfadeActive = alreadyAudible,
+            automixActive = crossfade?.isTransitioning() == true,
+        )
         // A rendition discarded and fetched again comes back under the same
         // URI, so a size measured for the last track isn't kept past it.
         measuredBitrateCache.clear()
@@ -5527,6 +5569,8 @@ class PlaybackService : MediaLibraryService() {
         ) return
         val attempts = recoveries.getOrDefault(mediaId, 0) + 1
         recoveries[mediaId] = attempts
+        // meld-hook: Phase 0 passive playback error telemetry
+        BitChordTrackLoadBridge.onPlaybackFailure(mediaId = mediaId, sourceId = null, error = error)
         TrackLog.w(
             "BitChord",
             "playback failed for $mediaId at ${position}ms (${error.errorCodeName}), attempt $attempts",
@@ -6387,6 +6431,15 @@ class PlaybackService : MediaLibraryService() {
             TrackLog.d("BitChord", "upgrade abandoned: only ${at.duration - at.position}ms of the track left")
             return
         }
+        // meld-hook: Phase 0/1 passive quality-upgrade swap observation
+        BitChordTrackLoadBridge.onQualityUpgradeObserved(
+            mediaId = mediaId,
+            fromSourceId = null,
+            toSourceId = stream.sourceConfigId,
+            playbackPositionMs = at.position,
+            allowedByUpstream = true,
+            reason = "upstream_swap_in",
+        )
 
         val upgradedUri = QualityUpgrade.upgradedUri(at.uri)
         // Whether the rendition entry already holds *this* stream's bytes,
@@ -7593,16 +7646,20 @@ class PlaybackService : MediaLibraryService() {
                     ?: Pair(null, TelemetryProvenance.UNKNOWN)
         }
 
+        val resolvedMime = dsd?.let { "audio/$it" } ?: format?.sampleMimeType
+        val resolvedSampleRate = dsdRateHz ?: measured?.sampleRateHz
+        val resolvedBitDepth = if (dsd != null) 1 else if (isLossless) measured?.bitDepth else null
+        val resolvedSourceName = currentSourceName(mediaId, player.currentMediaItem)
         NerdStats.publish(NerdStats.Snapshot(
-            mimeType = dsd?.let { "audio/$it" } ?: format?.sampleMimeType,
+            mimeType = resolvedMime,
             bitrateKbps = bitrate,
             bitrateProvenance = provenance,
             pcmDataRateKbps = if (isLossless) pcmDataRate else null,
-            sampleRateHz = dsdRateHz ?: measured?.sampleRateHz,
+            sampleRateHz = resolvedSampleRate,
             channels = measured?.channels,
-            bitDepth = if (dsd != null) 1 else if (isLossless) measured?.bitDepth else null,
+            bitDepth = resolvedBitDepth,
             claimed = NerdStats.declaredFormat(mediaId),
-            sourceName = currentSourceName(mediaId, player.currentMediaItem),
+            sourceName = resolvedSourceName,
             container = when (format?.containerMimeType) {
                 "audio/x-dsf" -> "DSF"
                 "audio/x-dff" -> "DFF"
@@ -7610,6 +7667,15 @@ class PlaybackService : MediaLibraryService() {
             },
             mediaId = mediaId,
         ), expectedGeneration = generation)
+        // meld-hook: Phase 0 passive first-audio telemetry
+        BitChordTrackLoadBridge.onFirstAudioRendered(
+            mediaId = mediaId,
+            sourceId = resolvedSourceName,
+            mimeType = resolvedMime,
+            bitrateKbps = bitrate,
+            sampleRateHz = resolvedSampleRate,
+            bitDepth = resolvedBitDepth,
+        )
     }
 
     /**

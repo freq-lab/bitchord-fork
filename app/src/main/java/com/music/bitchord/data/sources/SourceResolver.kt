@@ -7,6 +7,7 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.data.settings.DownloadQuality
+import com.music.bitchord.meld.playback.BitChordTrackLoadBridge
 import com.music.bitchord.playback.StreamContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -1560,13 +1561,35 @@ object SourceResolver {
     private fun remainingMs(until: Long): Long =
         ((until - System.nanoTime()) / 1_000_000).coerceAtLeast(0)
 
-    private suspend fun <T> attempt(source: MusicSource, block: suspend () -> T): T? = try {
-        block()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        TrackLog.w(TAG, "${source.displayName} failed: ${e.javaClass.simpleName}: ${e.message}")
-        null
+    private suspend fun <T> attempt(source: MusicSource, block: suspend () -> T): T? {
+        val startedAtNs = System.nanoTime()
+        return try {
+            block().also { result ->
+                // meld-hook: Phase 0 passive provider candidate timing
+                BitChordTrackLoadBridge.onProviderCandidateTimed(
+                    mediaId = TrackLog.currentTrackId(),
+                    sourceId = source.configId,
+                    sourceKind = source.kind,
+                    durationMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).coerceAtLeast(0L),
+                    matched = result != null && (result !is Collection<*> || result.isNotEmpty()),
+                    format = (result as? SourceStream)?.format,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // meld-hook: Phase 0 passive provider failure timing
+            BitChordTrackLoadBridge.onProviderCandidateTimed(
+                mediaId = TrackLog.currentTrackId(),
+                sourceId = source.configId,
+                sourceKind = source.kind,
+                durationMs = ((System.nanoTime() - startedAtNs) / 1_000_000L).coerceAtLeast(0L),
+                matched = false,
+                error = e,
+            )
+            TrackLog.w(TAG, "${source.displayName} failed: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
     }
 
     /**

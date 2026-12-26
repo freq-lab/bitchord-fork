@@ -150,6 +150,9 @@ object TrackLog {
     /** The track whose work this thread is doing, if it is doing any. */
     private val working = ThreadLocal<String?>()
 
+    // meld-hook: expose active coroutine-bound track id for Phase 0 provider timing
+    fun currentTrackId(): String? = working.get()
+
     /**
      * A coroutine context that files everything logged inside it against [id].
      *
