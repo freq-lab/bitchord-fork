@@ -20,6 +20,7 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "BitChord"
+include(":meld-core")
 include(":shared")
 include(":sharedUi")
 

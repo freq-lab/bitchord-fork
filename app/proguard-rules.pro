@@ -68,6 +68,8 @@
 # cover the generated serializers, and keeping the classes too costs little.
 -keep @kotlinx.serialization.Serializable class com.music.bitchord.** { *; }
 -keep @kotlinx.serialization.Serializable class com.my.kizzy.** { *; }
+# meld-hook: keep :meld-core @Serializable telemetry, identity, and contract models under R8
+-keep @kotlinx.serialization.Serializable class com.meld.** { *; }
 
 # ---- WebView bridges ------------------------------------------------------------
 # PoToken minting and the Spotify token page call back into these from JavaScript.

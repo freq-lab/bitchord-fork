@@ -297,6 +297,7 @@ val newPipeExtractorStripped = tasks.register<org.gradle.api.tasks.bundling.Jar>
 }
 
 dependencies {
+    implementation(project(":meld-core"))
     implementation(project(":shared"))
     implementation(project(":sharedUi"))
 
